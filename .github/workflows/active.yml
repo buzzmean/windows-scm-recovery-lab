@@ -1,0 +1,485 @@
+name: Active Windows proxy recovery
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  recovery:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Exercise interrupted replacement and launch guards
+        shell: pwsh
+        env:
+          LAB_ENV: ${{ runner.environment }}
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:LAB_ENV -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'buzzmean/windows-scm-recovery-lab' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Hosted runner required' }
+          $dir = Join-Path $env:ProgramFiles ('RecoveryLab-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          Push-Location $dir
+          try {
+            @'
+          module example.invalid/recoverylab
+
+          go 1.23.0
+
+          require golang.org/x/sys v0.35.0
+          '@ | Set-Content -Encoding utf8NoBOM go.mod
+            @'
+          golang.org/x/sys v0.35.0 h1:vz1N37gP5bs89s7He8XuIYXpyY0+QlsKmzipCbUtyxI=
+          golang.org/x/sys v0.35.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
+          '@ | Set-Content -Encoding utf8NoBOM go.sum
+            @'
+          package main
+
+          import (
+          	"bytes"
+          	"crypto/rand"
+          	"errors"
+          	"fmt"
+          	"os"
+          	"os/exec"
+          	"path/filepath"
+          	"time"
+
+          	"golang.org/x/sys/windows"
+          	"golang.org/x/sys/windows/registry"
+          	"golang.org/x/sys/windows/svc"
+          	"golang.org/x/sys/windows/svc/mgr"
+          )
+
+          const fail, verifyRestart svc.Cmd = 200, 201
+          const delay = 5 * time.Second
+
+          type inert struct{}
+
+          func (inert) Execute(_ []string, req <-chan svc.ChangeRequest, out chan<- svc.Status) (bool, uint32) {
+          	reason, err := svc.DynamicStartReason()
+          	if err != nil {
+          		return false, 87
+          	}
+          	state := svc.Status{State: svc.Running, Accepts: svc.AcceptStop}
+          	out <- state
+          	for r := range req {
+          		switch r.Cmd {
+          		case svc.Interrogate:
+          			out <- state
+          		case svc.Stop:
+          			return false, 0
+          		case fail:
+          			return false, 31
+          		case verifyRestart:
+          			if reason&svc.StartReasonRestartOnFailure != 0 {
+          				return false, 0
+          			}
+          			return false, 87
+          		}
+          	}
+          	return false, 1
+          }
+          func must(e error) {
+          	if e != nil {
+          		panic(e)
+          	}
+          }
+          func check(ok bool, msg string) {
+          	if !ok {
+          		panic(msg)
+          	}
+          }
+          func wait(s *mgr.Service, wanted svc.State) svc.Status {
+          	end := time.Now().Add(15 * time.Second)
+          	for time.Now().Before(end) {
+          		st, e := s.Query()
+          		must(e)
+          		if st.State == wanted {
+          			return st
+          		}
+          		time.Sleep(50 * time.Millisecond)
+          	}
+          	panic("state timeout")
+          }
+          func disabled(s *mgr.Service) {
+          	c, e := s.Config()
+          	must(e)
+          	check(c.StartType == mgr.StartDisabled, "SCM readback")
+          	k, e := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+s.Name, registry.QUERY_VALUE)
+          	must(e)
+          	defer k.Close()
+          	v, kind, e := k.GetIntegerValue("Start")
+          	must(e)
+          	check(kind == registry.DWORD && v == 4, "registry readback")
+          }
+          func cleanup(s *mgr.Service) {
+          	defer s.Close()
+          	defer func() { must(s.Delete()) }()
+          	must(s.ResetRecoveryActions())
+          	st, e := s.Query()
+          	must(e)
+          	if st.State != svc.Stopped {
+          		if st.State != svc.StopPending {
+          			_, e = s.Control(svc.Stop)
+          			must(e)
+          		}
+          		wait(s, svc.Stopped)
+          	}
+          }
+          func trial(m *mgr.Mgr) {
+          	var id [16]byte
+          	_, e := rand.Read(id[:])
+          	must(e)
+          	name := fmt.Sprintf("RecoveryLab%x", id)
+          	exe, e := filepath.Abs("worker.exe")
+          	must(e)
+          	s, e := m.CreateService(name, exe, mgr.Config{StartType: mgr.StartManual, ServiceStartName: `NT AUTHORITY\LocalService`}, name)
+          	must(e)
+          	defer func() {
+          		cleanup(s)
+          		for i := 0; i < 60; i++ {
+          			h, err := m.OpenService(name)
+          			if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+          				fmt.Println("DELETE verified")
+          				return
+          			}
+          			if err == nil {
+          				h.Close()
+          			} else if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+          				must(err)
+          			}
+          			time.Sleep(100 * time.Millisecond)
+          		}
+          		panic("delete pending")
+          	}()
+          	must(s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: delay}}, 86400))
+          	must(s.SetRecoveryActionsOnNonCrashFailures(true))
+          	check(!bytes.Equal(read("lab.exe"), read("prior.exe")), "identical builds")
+          	checkPair("lab.exe")
+          	gui("42")
+          	task("before")
+          	must(s.Start())
+          	check(wait(s, svc.Running).ProcessId != 0, "initial service")
+          	fmt.Println("BASELINE service GUI task")
+          	t := time.Now()
+          	_, e = s.Control(fail)
+          	must(e)
+          	check(wait(s, svc.Stopped).Win32ExitCode == 31, "failure not observed")
+          	mode(s, windows.SERVICE_DISABLED)
+          	disabled(s)
+          	check(time.Since(t) < delay/2, "barrier too late")
+          	child := exec.Command("./lab.exe", "replace")
+          	child.Stdout = os.Stdout
+          	child.Stderr = os.Stderr
+          	err := child.Run()
+          	check(err != nil && child.ProcessState != nil && child.ProcessState.ExitCode() == 77, "replacement interrupted at wrong stage")
+          	equal("worker.exe", "prior.exe")
+          	equal("parked.bin", "lab.exe")
+          	fmt.Println("INTERRUPTED worker changed GUI parked")
+          	probe := func() {
+          		disabled(s)
+          		check(errors.Is(s.Start(), windows.ERROR_SERVICE_DISABLED), "manual launch not blocked")
+          		check(errors.Is(exec.Command("./window.exe", "gui").Run(), os.ErrNotExist), "GUI not blocked")
+          	}
+          	probe()
+          	task("blocked")
+          	must(os.WriteFile("paused.flag", []byte("ok"), 0600))
+          	deadline := time.Now().Add(60 * time.Second)
+          	for {
+          		if _, e := os.Stat("restored.flag"); e == nil {
+          			break
+          		}
+          		check(time.Now().Before(deadline), "receipt timeout")
+          		st, e := s.Query()
+          		must(e)
+          		check(st.State == svc.Stopped && st.ProcessId == 0 && st.Win32ExitCode == 31, "premature start")
+          		time.Sleep(50 * time.Millisecond)
+          	}
+          	for {
+          		st, e := s.Query()
+          		must(e)
+          		check(st.State == svc.Stopped && st.ProcessId == 0 && st.Win32ExitCode == 31, "unexpected start")
+          		if time.Since(t) > delay+3*time.Second {
+          			break
+          		}
+          		time.Sleep(50 * time.Millisecond)
+          	}
+          	probe()
+          	task("blocked")
+          	fmt.Println("BLOCKED service GUI task after worker exit and recovery delay")
+          	// Restore the paired entry point last. Leave the service disabled until readback.
+          	equal("worker.exe", "prior.exe")
+          	equal("ready.bin", "prior.exe")
+          	must(os.Rename("ready.bin", "window.exe"))
+          	checkPair("prior.exe")
+          	disabled(s)
+          	mode(s, windows.SERVICE_DEMAND_START)
+          	must(s.Start())
+          	check(wait(s, svc.Running).ProcessId != 0, "service did not return")
+          	gui("43")
+          	fmt.Println("RESTORED service GUI and pair bytes")
+          }
+
+          var generation = "42"
+
+          func read(f string) []byte { b, e := os.ReadFile(f); must(e); return b }
+          func equal(a, b string)    { check(bytes.Equal(read(a), read(b)), "pair mismatch") }
+          func checkPair(src string) { equal("worker.exe", src); equal("window.exe", src) }
+          func mode(s *mgr.Service, m uint32) {
+          	must(windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, m, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil))
+          }
+          func gui(want string) {
+          	out, e := exec.Command("./window.exe", "gui").Output()
+          	must(e)
+          	check(string(out) == want, "GUI version")
+          }
+          func task(stage string) {
+          	p := exec.Command("pwsh.exe", "-NoProfile", "-NonInteractive", "-File", "./probe.ps1", stage)
+          	p.Stdout = os.Stdout
+          	p.Stderr = os.Stderr
+          	must(p.Run())
+          }
+          func main() {
+          	if len(os.Args) == 2 {
+          		switch os.Args[1] {
+          		case "gui":
+          			fmt.Print(generation)
+          			return
+          		case "watch":
+          			if generation == "42" {
+          				os.Exit(42)
+          			}
+          			os.Exit(43)
+          		}
+          	}
+          	service, e := svc.IsWindowsService()
+          	must(e)
+          	if service {
+          		check(len(os.Args) == 2, "service arguments")
+          		must(svc.Run(os.Args[1], inert{}))
+          		return
+          	}
+          	for k, v := range map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "LAB_ENV": "github-hosted", "RUNNER_OS": "Windows"} {
+          		check(os.Getenv(k) == v, "hosted manual Windows job only")
+          	}
+          	if len(os.Args) == 2 && os.Args[1] == "replace" {
+          		must(os.Rename("window.exe", "parked.bin"))
+          		must(os.Rename("worker.exe", "retired.bin"))
+          		must(os.Rename("next.bin", "worker.exe"))
+          		os.Exit(77)
+          	}
+          	m, e := mgr.Connect()
+          	must(e)
+          	defer m.Disconnect()
+          	trial(m)
+          }
+          '@ | Set-Content -Encoding utf8NoBOM main.go
+            @'
+          param([ValidateSet('before','blocked','after')] [string]$Stage)
+          $ErrorActionPreference='Stop'
+          $n=$env:LAB_TASK_NAME
+          if ($n -notmatch '^RecoveryLab-[a-f0-9]{32}$' -or $env:LAB_ENV -ne 'github-hosted') { throw 'scope' }
+          $api=New-Object -ComObject Schedule.Service
+          $api.Connect()
+          $root=$api.GetFolder('\')
+          $t=$root.GetTask($n)
+          if ($t.Definition.Actions.Item(1).Path -ne (Join-Path $PSScriptRoot 'worker.exe')) { throw 'action' }
+          if ($Stage -eq 'blocked') {
+            if ($t.Enabled -or $t.GetInstances(0).Count -ne 0) { throw 'not disabled' }
+            $rejected=$false
+            try { $null=$t.Run($null) } catch {
+              $why=$_.Exception.GetBaseException()
+              if (("{0:X8}" -f $why.HResult) -notin @("80041326","8004130A","800710E0")) { throw }
+              Write-Output ('TASK refusal 0x{0:X8}' -f $why.HResult)
+              $rejected=$true
+            }
+            $t=$root.GetTask($n)
+            if (!$rejected -or $t.Enabled -or $t.LastTaskResult -ne 42 -or $t.GetInstances(0).Count -ne 0) { throw 'not blocked' }
+            return
+          }
+          if ($Stage -eq 'after') { $t.Enabled=$true }
+          $want=if ($Stage -eq 'before') { 42 } else { 43 }
+          $null=$t.Run($null)
+          for ($i=0;$i -lt 150;$i++) {
+            Start-Sleep -Milliseconds 100
+            $t=$root.GetTask($n)
+            if ($t.LastTaskResult -eq $want -and $t.GetInstances(0).Count -eq 0) { break }
+          }
+          if ($t.LastTaskResult -ne $want -or $t.GetInstances(0).Count -ne 0) { throw "watchdog result $($t.LastTaskResult)" }
+          $t.Enabled=$false
+          if ($root.GetTask($n).Enabled) { throw 'disable failed' }
+          Write-Output "TASK generation $want"
+          '@ | Set-Content -Encoding utf8NoBOM probe.ps1
+            @'
+          param([string]$tag)
+          $ErrorActionPreference='Stop'
+          if ($tag -notmatch '^[a-f0-9]{32}$'){throw 'invalid'}
+          Add-Type -Path (Join-Path $PSScriptRoot 'native.cs')
+          [NativeLab]::CheckResponse("http://$tag.invalid/$tag",$tag)
+          '@ | Set-Content -Encoding utf8NoBOM fetch.ps1
+            @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeLab {
+           [DllImport("dnsapi.dll")] public static extern bool DnsFlushResolverCache();
+           [StructLayout(LayoutKind.Explicit,Size=16)] struct Item {
+            [FieldOffset(0)] public int key;
+            [FieldOffset(8)] public IntPtr value;
+           }
+           [StructLayout(LayoutKind.Sequential)] struct ListData {
+            public int size;
+            public IntPtr name;
+            public int count, error;
+            public IntPtr entries;
+           }
+           [DllImport("wininet.dll",SetLastError=true)] static extern bool InternetQueryOptionW(IntPtr h,int opt,ref ListData list,ref int length);
+           [DllImport("wininet.dll",SetLastError=true)] static extern bool InternetSetOptionW(IntPtr h,int opt,ref ListData list,int length);
+           [DllImport("wininet.dll",SetLastError=true)] static extern bool InternetSetOptionW(IntPtr h,int opt,IntPtr data,int length);
+           [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr p);
+           public static string[] Read(){
+            var items = new Item[4];
+            for(int i=0;i<4;i++) items[i].key=i+1;
+            var pin=GCHandle.Alloc(items,GCHandleType.Pinned);
+            try{
+             var d = new ListData{size=Marshal.SizeOf<ListData>(),count=4,entries=pin.AddrOfPinnedObject()};
+             int len=d.size;
+             if(!InternetQueryOptionW(IntPtr.Zero,75,ref d,ref len)) throw new Exception("WinINet read");
+             var r=new string[4];r[0]=items[0].value.ToInt32().ToString();
+             for(int i=1;i<4;i++) r[i]=Marshal.PtrToStringUni(items[i].value)??"";
+             return r;
+            }finally{
+             for(int i=1;i<4;i++) if(items[i].value!=IntPtr.Zero) GlobalFree(items[i].value);
+             pin.Free();
+            }
+           }
+           [DllImport("wininet.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr InternetOpenW(string agent,int mode,string proxy,string bypass,int flags);
+           [DllImport("wininet.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr InternetOpenUrlW(IntPtr h,string url,string headers,int length,uint flags,IntPtr ctx);
+           [DllImport("wininet.dll")] static extern bool InternetReadFile(IntPtr h,byte[] buf,int size,out int read);
+           [DllImport("wininet.dll")] static extern bool InternetCloseHandle(IntPtr h);
+           public static bool Set(string[] before,string[] after){
+            var items = new Item[4];
+            items[0].key=1;items[0].value=new IntPtr(int.Parse(after[0]));
+            var pin=GCHandle.Alloc(items,GCHandleType.Pinned);
+            try{
+             for(int i=1;i<4;i++){items[i].key=i+1;items[i].value=Marshal.StringToHGlobalUni(after[i]);}
+             var d=new ListData{size=Marshal.SizeOf<ListData>(),count=4,entries=pin.AddrOfPinnedObject()};
+             if(!System.Linq.Enumerable.SequenceEqual(Read(),before))return false;
+             if(!InternetSetOptionW(IntPtr.Zero,75,ref d,d.size))throw new Exception("write failed");
+             foreach(int op in new int[]{39,37}) if(!InternetSetOptionW(IntPtr.Zero,op,IntPtr.Zero,0))throw new Exception("refresh failed");
+             return System.Linq.Enumerable.SequenceEqual(Read(),after);
+            }finally{for(int i=1;i<4;i++)Marshal.FreeHGlobal(items[i].value);pin.Free();}
+           }
+           public static void CheckResponse(string url,string expected){
+            var h=InternetOpenW("RecoveryLab",0,null,null,0);
+            if(h==IntPtr.Zero)throw new Exception("open");
+            try{
+             var q=InternetOpenUrlW(h,url,null,0,0x84280000,IntPtr.Zero);
+             if(q==IntPtr.Zero)throw new Exception("request failed");
+             try{
+              byte[] buf=new byte[128];int n;
+              if(!InternetReadFile(q,buf,buf.Length,out n)||System.Text.Encoding.ASCII.GetString(buf,0,n)!=expected)throw new Exception("response mismatch");
+             }finally{InternetCloseHandle(q);}
+            }finally{InternetCloseHandle(h);}
+           }
+          }
+          '@ | Set-Content -Encoding utf8NoBOM native.cs
+            go build -mod=readonly -trimpath -o lab.exe .
+            if ($LASTEXITCODE) { throw 'Build failed' }
+            go build -mod=readonly -trimpath -ldflags '-X main.generation=43' -o prior.exe .
+            if ($LASTEXITCODE) { throw 'Second build failed' }
+            Copy-Item lab.exe worker.exe
+            Copy-Item lab.exe window.exe
+            Copy-Item prior.exe ready.bin
+            Copy-Item prior.exe next.bin
+            $api=New-Object -ComObject Schedule.Service
+            $api.Connect()
+            $root=$api.GetFolder('\')
+            $def=$api.NewTask(0)
+            $def.Settings.AllowDemandStart=$true
+            $def.Settings.ExecutionTimeLimit='PT1M'
+            $def.Settings.DisallowStartIfOnBatteries=$false
+            $action=$def.Actions.Create(0)
+            $action.Path=Join-Path $dir 'worker.exe'
+            $action.Arguments='watch'
+            $env:LAB_TASK_NAME=Split-Path -Leaf $dir
+            $null=$root.RegisterTaskDefinition($env:LAB_TASK_NAME,$def,2,'S-1-5-19',$null,5)
+            try {
+              Add-Type -Path (Join-Path $dir 'native.cs')
+            $base=[NativeLab]::Read()
+            if (($base[0] -band 2) -or $base[1] -or $base[3]) {throw 'Existing proxy or PAC'}
+            $active=$base.Clone()
+            $active[0]='3'
+            $active[2]='<local>'
+            $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+            $listener.Start()
+            $active[1]='http='+$listener.LocalEndpoint.ToString()
+            $tag=[guid]::NewGuid().ToString('N')
+            $challenge="http://$tag.invalid/$tag"
+            $process=$null
+            $socket=$null
+            try {
+             if (![NativeLab]::Set($base,$active)){throw 'WinINet activation'}
+             Write-Output 'ACTIVE proxy readback confirmed'
+             $process=Start-Process -WorkingDirectory $dir -FilePath (Join-Path $dir 'lab.exe') -NoNewWindow -PassThru
+             $until=[datetime]::UtcNow.AddSeconds(35)
+             while(!(Test-Path -LiteralPath 'paused.flag')){
+              if ($process.HasExited -or [datetime]::UtcNow -gt $until){throw 'interruption not reached'}
+              Start-Sleep -Milliseconds 50
+             }
+             $request=Start-Process -WorkingDirectory $dir -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList '-NoProfile','-NonInteractive','-File','fetch.ps1',$tag -NoNewWindow -PassThru
+             $served=$false
+             $until=[datetime]::UtcNow.AddSeconds(20)
+             while (!$served -and [datetime]::UtcNow -lt $until){
+              if(!$listener.Pending()){
+               if($request.HasExited){break}
+               Start-Sleep -Milliseconds 50
+               continue
+              }
+              $socket=$listener.AcceptTcpClient()
+              $socket.ReceiveTimeout=3000
+              $stream=$socket.GetStream()
+              $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::ASCII)
+              $line=$reader.ReadLine()
+              if($line -cne "GET $challenge HTTP/1.1" -and $line -cne "GET $challenge HTTP/1.0"){$socket.Dispose();continue}
+              while ($reader.ReadLine()){}
+              $out=[Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 32`r`nConnection: close`r`n`r`n$tag")
+              $stream.Write($out,0,$out.Length)
+              $socket.Dispose()
+              $served=$true
+             }
+             if (!$served -or !$request.WaitForExit(10000) -or $request.ExitCode -ne 0){throw 'proxy exchange failed'}
+             Write-Output 'ACTIVE separate WinINet client confirmed response while blocked'
+             $edited=$active.Clone()
+             $edited[2]='<local>;example.invalid'
+             if (![NativeLab]::Set($active,$edited)){throw 'edit'}
+             if ([NativeLab]::Set($active,$base) -or ![System.Linq.Enumerable]::SequenceEqual[string]([NativeLab]::Read(),$edited)){throw 'stale overwrite'}
+             Write-Output 'ACTIVE foreign edit preserved'
+             if (![NativeLab]::Set($edited,$active)){throw 'undo fixture edit'}
+            } finally {
+             $now=[NativeLab]::Read()
+             if ([System.Linq.Enumerable]::SequenceEqual[string]($now,$active)){
+              if(![NativeLab]::Set($active,$base)){throw 'restore failed'}
+             }
+             if($null -ne $socket){$socket.Dispose()}
+             $listener.Stop()
+             if(![System.Linq.Enumerable]::SequenceEqual[string]([NativeLab]::Read(),$base)){throw 'recovery not confirmed'}
+             Write-Output 'ACTIVE original flags server bypass PAC verified'
+            }
+            [IO.File]::WriteAllText((Join-Path $dir 'restored.flag'),'ok')
+            if (!$process.WaitForExit(45000) -or $process.ExitCode -ne 0){throw 'joint test failed'}
+              & .\probe.ps1 after
+            } finally {
+              $root.DeleteTask($env:LAB_TASK_NAME,0)
+              if (@($root.GetTasks(1) | Where-Object Name -eq $env:LAB_TASK_NAME).Count) { throw 'task remains' }
+              Write-Output 'TASK deletion verified'
+            }
+            Write-Output 'JOINT PASS'
+          } finally {
+            Pop-Location
+            foreach ($name in 'ready.bin','next.bin','window.exe','worker.exe','prior.exe','parked.bin','retired.bin','probe.ps1','restored.flag','paused.flag','fetch.ps1','native.cs','lab.exe','main.go','go.mod','go.sum') {
+              $p = Join-Path $dir $name
+              if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -ErrorAction Stop }
+            }
+            [IO.Directory]::Delete($dir, $false)
+          }
