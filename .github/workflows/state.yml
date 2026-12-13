@@ -93,7 +93,9 @@ jobs:
            $file=Join-Path $env:windir 'System32\drivers\etc\hosts'
            $temp=$file+'.'+$id
            $bytes=[IO.File]::ReadAllBytes($file)
-           $acl=(Get-Acl -LiteralPath $file).Sddl
+           $security=Get-Acl -LiteralPath $file
+           $acl=$security.Sddl
+           $original=$temp+'.original' 
            $name=$id.ToLowerInvariant()+'.invalid'
            $first=[Net.IPAddress]::Loopback.ToString()
            $second=$first.Substring(0,$first.Length-1)+'2'
@@ -108,8 +110,14 @@ jobs:
             if (!(EqualBytes ([IO.File]::ReadAllBytes($file)) $from)){return $false}
             [IO.File]::WriteAllBytes($temp,$to)
             if (!(EqualBytes ([IO.File]::ReadAllBytes($file)) $from)){return $false}
-            [IO.File]::Replace($temp,$file,$temp+".bak")
-            [IO.File]::Delete($temp+".bak")
+            if(EqualBytes $from $bytes){
+             [IO.File]::Replace($temp,$file,$original)
+             Check (EqualBytes ([IO.File]::ReadAllBytes($original)) $bytes) 'saved bytes'
+             Check ((Get-Acl -LiteralPath $original).Sddl -ceq $acl) 'saved ACL'
+            }else{
+             [IO.File]::Replace($temp,$file,$temp+".bak")
+             [IO.File]::Delete($temp+".bak")
+            }
             Check ([NativeLab]::DnsFlushResolverCache()) 'DNS refresh'
             Check (EqualBytes ([IO.File]::ReadAllBytes($file)) $to) 'hosts verification'
             return $true
@@ -132,8 +140,19 @@ jobs:
             Write-Output 'DNS resolver transitions and unrelated line verified'
            }finally{
             $actual=[IO.File]::ReadAllBytes($file)
+            $before=Get-Acl -LiteralPath $file
+            $sec=[System.Security.AccessControl.AccessControlSections]::Access
+            $sameDacl=$security.GetSecurityDescriptorSddlForm($sec) -ceq $before.GetSecurityDescriptorSddlForm($sec)
+            Write-Output ("DNS replacement ownerSame={0} groupSame={1} accessSame={2}" -f ($security.Owner -ceq $before.Owner),($security.Group -ceq $before.Group),$sameDacl)
             foreach ($known in @($restored,$changed,$new,$old)){
-             if(EqualBytes $actual $known){Check (Swap $known $bytes) 'fixture cleanup';break}
+             if(EqualBytes $actual $known){
+              Check (EqualBytes ([IO.File]::ReadAllBytes($original)) $bytes) 'backup changed'
+              Check ((Get-Acl -LiteralPath $original).Sddl -ceq $acl) 'backup ACL'
+              Check (EqualBytes ([IO.File]::ReadAllBytes($file)) $known) 'foreign edit'
+              [IO.File]::Move($original,$file,$true)
+              Check ([NativeLab]::DnsFlushResolverCache()) 'cleanup flush'
+              break
+             }
             }
             if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}
             Check (EqualBytes ([IO.File]::ReadAllBytes($file)) $bytes) 'original bytes'
@@ -216,6 +235,7 @@ jobs:
           try{
            foreach ($test in 'Test-Registration','Test-Names','Test-Proxy'){
             try { & $test } catch {
+             if ($_.Exception.Message -match '^[a-zA-Z ]{1,32}$'){Write-Output ("FAIL check "+$_.Exception.Message)}
              $failed++
              Write-Output ("FAIL {0} line {1} type {2} code {3}" -f $test,$_.InvocationInfo.ScriptLineNumber,$_.Exception.GetBaseException().GetType().Name,$_.Exception.GetBaseException().HResult)
             }
