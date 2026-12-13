@@ -1,0 +1,230 @@
+name: Windows state recovery
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  state:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Check temporary registration, local name resolution and WinINet
+        shell: pwsh
+        env:
+          LAB_ENV: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference='Stop'
+          Set-StrictMode -Version Latest
+          if ($env:LAB_ENV -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_REPOSITORY -ne 'buzzmean/windows-scm-recovery-lab') {throw 'hosted lab only'}
+          function Check($ok,$label){if(!$ok){throw $label}}
+          $id='StateLab'+[guid]::NewGuid().ToString('N')
+          $dir=Join-Path $env:RUNNER_TEMP $id
+          $null=New-Item $dir -ItemType Directory
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeLab {
+           [DllImport("dnsapi.dll")] public static extern bool DnsFlushResolverCache();
+           [StructLayout(LayoutKind.Explicit,Size=16)] struct Item {
+            [FieldOffset(0)] public int key;
+            [FieldOffset(8)] public IntPtr value;
+           }
+           [StructLayout(LayoutKind.Sequential)] struct ListData {
+            public int size;
+            public IntPtr name;
+            public int count, error;
+            public IntPtr entries;
+           }
+           [DllImport("wininet.dll",SetLastError=true)] static extern bool InternetQueryOptionW(IntPtr h,int opt,ref ListData list,ref int length);
+           [DllImport("wininet.dll",SetLastError=true)] static extern bool InternetSetOptionW(IntPtr h,int opt,ref ListData list,int length);
+           [DllImport("wininet.dll",SetLastError=true)] static extern bool InternetSetOptionW(IntPtr h,int opt,IntPtr data,int length);
+           [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr p);
+           public static string[] Read(){
+            var items = new Item[4];
+            for(int i=0;i<4;i++) items[i].key=i+1;
+            var pin=GCHandle.Alloc(items,GCHandleType.Pinned);
+            try{
+             var d = new ListData{size=Marshal.SizeOf<ListData>(),count=4,entries=pin.AddrOfPinnedObject()};
+             int len=d.size;
+             if(!InternetQueryOptionW(IntPtr.Zero,75,ref d,ref len)) throw new Exception("WinINet read");
+             var r=new string[4];r[0]=items[0].value.ToInt32().ToString();
+             for(int i=1;i<4;i++) r[i]=Marshal.PtrToStringUni(items[i].value)??"";
+             return r;
+            }finally{
+             for(int i=1;i<4;i++) if(items[i].value!=IntPtr.Zero) GlobalFree(items[i].value);
+             pin.Free();
+            }
+           }
+           public static bool Change(string[] expected,string bypass){
+            var value=Marshal.StringToHGlobalUni(bypass);
+            var pin=GCHandle.Alloc(new Item[]{new Item{key=3,value=value}},GCHandleType.Pinned);
+            try{
+             var d=new ListData{size=Marshal.SizeOf<ListData>(),count=1,entries=pin.AddrOfPinnedObject()};
+             var now=Read();
+             if(expected.Length!=4) throw new Exception("snapshot");
+             for(int i=0;i<4;i++) if(now[i]!=expected[i])return false;
+             if(!InternetSetOptionW(IntPtr.Zero,75,ref d,d.size)) throw new Exception("WinINet set");
+             foreach(int op in new int[]{39,37}) if(!InternetSetOptionW(IntPtr.Zero,op,IntPtr.Zero,0)) throw new Exception("WinINet refresh");
+             return true;
+            }finally{pin.Free();Marshal.FreeHGlobal(value);}
+           }
+          }
+          '@
+          function Test-Proxy {
+           $base=[NativeLab]::Read()
+           Check (($base[0] -band 2) -eq 0 -and !$base[3]) 'unexpected managed or active proxy'
+           $a=$base.Clone();$b=$base.Clone()
+           $a[2]=$id.ToLowerInvariant()+'.invalid';$b[2]='second-'+$a[2]
+           function Same($one,$two){return [System.Linq.Enumerable]::SequenceEqual[string]($one,$two)}
+           try {
+            Check ([NativeLab]::Change($base,$a[2])) 'initial compare'
+            Check (Same ([NativeLab]::Read()) $a) 'initial readback'
+            Check ([NativeLab]::Change($a,$b[2])) 'second writer'
+            Check (![NativeLab]::Change($a,$base[2])) 'stale restore'
+            Check (Same ([NativeLab]::Read()) $b) 'new value lost'
+            Write-Output 'PROXY stale snapshot rejected'
+           } finally {
+            $now=[NativeLab]::Read()
+            if ((Same $now $b) -or (Same $now $a)) {Check ([NativeLab]::Change($now,$base[2])) 'cleanup compare'}
+            Check (Same ([NativeLab]::Read()) $base) 'WinINet final state'
+           }
+           Write-Output 'PROXY four fields restored'
+          }
+          function Test-Names {
+           $file=Join-Path $env:windir 'System32\drivers\etc\hosts'
+           $temp=$file+'.'+$id
+           $bytes=[IO.File]::ReadAllBytes($file)
+           $acl=(Get-Acl -LiteralPath $file).Sddl
+           $name=$id.ToLowerInvariant()+'.invalid'
+           $first=[Net.IPAddress]::Loopback.ToString()
+           $second=$first.Substring(0,$first.Length-1)+'2'
+           function Row($ip){return [Text.Encoding]::ASCII.GetBytes("`r`n$ip $name`r`n")}
+           [byte[]]$foreign=[Text.Encoding]::ASCII.GetBytes("# independent $id`r`n")
+           [byte[]]$old=$bytes+(Row $first)
+           [byte[]]$new=$bytes+(Row $second)
+           [byte[]]$changed=$new+$foreign
+           [byte[]]$restored=$old+$foreign
+           function EqualBytes([byte[]]$x,[byte[]]$y){return [System.Linq.Enumerable]::SequenceEqual[byte]($x,$y)}
+           function Swap([byte[]]$from,[byte[]]$to){
+            if (!(EqualBytes ([IO.File]::ReadAllBytes($file)) $from)){return $false}
+            [IO.File]::WriteAllBytes($temp,$to)
+            if (!(EqualBytes ([IO.File]::ReadAllBytes($file)) $from)){return $false}
+            [IO.File]::Replace($temp,$file,$temp+".bak")
+            [IO.File]::Delete($temp+".bak")
+            Check ([NativeLab]::DnsFlushResolverCache()) 'DNS refresh'
+            Check (EqualBytes ([IO.File]::ReadAllBytes($file)) $to) 'hosts verification'
+            return $true
+           }
+           function Resolve-Local($want){
+            for($i=0;$i -lt 20;$i++){
+             try{$ips=@([Net.Dns]::GetHostAddresses($name) | ForEach-Object ToString)
+              if($ips.Count -eq 1 -and $ips[0] -eq $want){return}
+             }catch [Net.Sockets.SocketException]{}
+             Start-Sleep -Milliseconds 150
+            }
+            throw 'resolver mismatch'
+           }
+           try{
+            Check (Swap $bytes $old) 'seed'; Resolve-Local $first
+            Check (Swap $old $new) 'change'; Resolve-Local $second
+            Check (Swap $new $changed) 'independent line'
+            Check (!(Swap $new $old)) 'stale file'
+            Check (Swap $changed $restored) 'line retained'; Resolve-Local $first
+            Write-Output 'DNS resolver transitions and unrelated line verified'
+           }finally{
+            $actual=[IO.File]::ReadAllBytes($file)
+            foreach ($known in @($restored,$changed,$new,$old)){
+             if(EqualBytes $actual $known){Check (Swap $known $bytes) 'fixture cleanup';break}
+            }
+            if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}
+            Check (EqualBytes ([IO.File]::ReadAllBytes($file)) $bytes) 'original bytes'
+            Check ((Get-Acl -LiteralPath $file).Sddl -ceq $acl) 'original ACL'
+           }
+           Write-Output 'DNS original bytes and ACL verified'
+          }
+          function Test-Registration {
+           $cu=[Microsoft.Win32.Registry]::CurrentUser
+           $path='Software\Microsoft\Windows\CurrentVersion\Uninstall\'+$id
+           Check ($null -eq $cu.OpenSubKey($path)) 'registry collision'
+           $key=$cu.CreateSubKey($path)
+           $exe=Join-Path $dir 'unins001.exe'
+           $dat=Join-Path $dir 'unins001.dat'
+           $empty=Join-Path $dir 'unins000.dat'
+           $cmd='"'+$exe+'"'
+           $reg='HKCU:\'+$path
+           function PairState {
+            $x=[IO.File]::ReadAllText($exe)
+            $y=[IO.File]::ReadAllText($dat)
+            return "$x/$y"
+           }
+           try {
+            [IO.File]::WriteAllText($empty,'')
+            [IO.File]::WriteAllText($exe,'new')
+            [IO.File]::WriteAllText($dat,'new')
+            [IO.File]::WriteAllText($exe+'.saved','old')
+            [IO.File]::WriteAllText($dat+'.saved','old')
+            $key.SetValue('UninstallString',$cmd,'String')
+            $key.SetValue('DisplayVersion','new','String')
+            $key.SetValue('NoModify',1,'DWord')
+            $key.SetValue('SystemComponent',1,'DWord')
+            $acl=(Get-Acl -LiteralPath $reg).Sddl
+            $child=Join-Path $dir 'interrupt.ps1'
+            [IO.File]::WriteAllText($child,@'
+          $ErrorActionPreference='Stop'
+          $f=Join-Path $PSScriptRoot 'unins001.exe'
+          [IO.File]::Replace($f+'.saved',$f,$f+'.backup')
+          [Environment]::Exit(77)
+          '@)
+            & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $child
+            Check ($LASTEXITCODE -eq 77 -and (PairState) -ceq 'old/new') 'interruption'
+            $global:LASTEXITCODE=0
+            function Resume-Pair {
+             if ((Get-Acl -LiteralPath $reg).Sddl -cne $acl -or $key.GetValue('UninstallString') -cne $cmd -or $key.GetValueKind('UninstallString') -ne 'String' -or $key.GetValueKind('DisplayVersion') -ne 'String' -or $key.GetValueKind('NoModify') -ne 'DWord' -or $key.GetValue('NoModify') -ne 1) {return 'HOLD'}
+             $v=$key.GetValue('DisplayVersion')
+             $state=PairState
+             if($v -ceq 'old' -and $state -ceq 'old/old'){return 'DONE'}
+             if($v -cne 'new' -or $state -cnotin @('old/new','old/old')){return 'HOLD'}
+             if($state -ceq 'old/new'){
+              Check ([IO.File]::ReadAllText($dat+'.saved') -ceq 'old') 'data identity'
+              [IO.File]::Replace($dat+'.saved',$dat,$dat+'.backup')
+             }
+             Check ((PairState) -ceq 'old/old') 'pair'
+             $key.SetValue('DisplayVersion','old','String')
+             return 'RESUMED'
+            }
+            $other=$cu.OpenSubKey($path,$true)
+            try {
+             $other.SetValue('NoModify','1','String')
+             Check ((Resume-Pair) -eq 'HOLD' -and (PairState) -ceq 'old/new' -and $key.GetValueKind('NoModify') -eq 'String') 'preserve type'
+             $other.SetValue('NoModify',1,'DWord')
+             $other.SetValue('UninstallString','changed','String')
+             Check ((Resume-Pair) -eq 'HOLD' -and $key.GetValue('UninstallString') -ceq 'changed') 'preserve target'
+             $other.SetValue('UninstallString',$cmd,'String')
+             $other.SetValue('Independent',7,'DWord')
+            }finally{$other.Dispose()}
+            Check ((Resume-Pair) -eq 'RESUMED') 'recovery'
+            Check ((Resume-Pair) -eq 'DONE') 'idempotence'
+            Check ($key.GetValue('Independent') -eq 7 -and (Get-Item $empty).Length -eq 0 -and (Get-Acl -LiteralPath $reg).Sddl -ceq $acl) 'retention'
+            Write-Output 'REGISTRY typed conflicts preserved, interrupted pair resumed once, ACL verified'
+           }finally{
+            $key.Dispose()
+            $cu.DeleteSubKey($path)
+            Check ($null -eq $cu.OpenSubKey($path)) 'registry cleanup'
+           }
+           Write-Output 'REGISTRY cleanup verified'
+          }
+          $failed=0
+          try{
+           foreach ($test in 'Test-Registration','Test-Names','Test-Proxy'){
+            try { & $test } catch {
+             $failed++
+             Write-Output ("FAIL {0} line {1} type {2} code {3}" -f $test,$_.InvocationInfo.ScriptLineNumber,$_.Exception.GetBaseException().GetType().Name,$_.Exception.GetBaseException().HResult)
+            }
+           }
+          }finally{
+           foreach ($n in 'unins001.dat','unins001.exe','unins000.dat','unins001.exe.saved','unins001.dat.saved','unins001.exe.backup','unins001.dat.backup','interrupt.ps1'){
+            [IO.File]::Delete((Join-Path $dir $n))
+           }
+           [IO.Directory]::Delete($dir,$false)
+          }
+          if($failed){throw "Failed checks: $failed"}
+          Write-Output 'STATE PASS'
