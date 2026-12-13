@@ -1,0 +1,219 @@
+name: Windows service recovery
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  recovery:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Check delayed recovery on two temporary services
+        shell: pwsh
+        env:
+          LAB_ENV: ${{ runner.environment }}
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:LAB_ENV -ne 'github-hosted') { throw 'Hosted runner required' }
+          $dir = Join-Path $env:ProgramFiles ('RecoveryLab-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          Push-Location $dir
+          try {
+            @'
+          module example.invalid/recoverylab
+
+          go 1.23.0
+
+          require golang.org/x/sys v0.35.0
+          '@ | Set-Content -Encoding utf8NoBOM go.mod
+            @'
+          golang.org/x/sys v0.35.0 h1:vz1N37gP5bs89s7He8XuIYXpyY0+QlsKmzipCbUtyxI=
+          golang.org/x/sys v0.35.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
+          '@ | Set-Content -Encoding utf8NoBOM go.sum
+            @'
+          package main
+
+          import (
+          	"crypto/rand"
+          	"errors"
+          	"fmt"
+          	"os"
+          	"time"
+
+          	"golang.org/x/sys/windows"
+          	"golang.org/x/sys/windows/registry"
+          	"golang.org/x/sys/windows/svc"
+          	"golang.org/x/sys/windows/svc/mgr"
+          )
+
+          const fail, verifyRestart svc.Cmd = 200, 201
+          const delay = 5 * time.Second
+
+          type inert struct{}
+
+          func (inert) Execute(_ []string, req <-chan svc.ChangeRequest, out chan<- svc.Status) (bool, uint32) {
+          	reason, err := svc.DynamicStartReason()
+          	if err != nil {
+          		return false, 87
+          	}
+          	state := svc.Status{State: svc.Running, Accepts: svc.AcceptStop}
+          	out <- state
+          	for r := range req {
+          		switch r.Cmd {
+          		case svc.Interrogate:
+          			out <- state
+          		case svc.Stop:
+          			return false, 0
+          		case fail:
+          			return false, 31
+          		case verifyRestart:
+          			if reason&svc.StartReasonRestartOnFailure != 0 {
+          				return false, 0
+          			}
+          			return false, 87
+          		}
+          	}
+          	return false, 1
+          }
+          func must(e error) {
+          	if e != nil {
+          		panic(e)
+          	}
+          }
+          func check(ok bool, msg string) {
+          	if !ok {
+          		panic(msg)
+          	}
+          }
+          func wait(s *mgr.Service, wanted svc.State) svc.Status {
+          	end := time.Now().Add(15 * time.Second)
+          	for time.Now().Before(end) {
+          		st, e := s.Query()
+          		must(e)
+          		if st.State == wanted {
+          			return st
+          		}
+          		time.Sleep(50 * time.Millisecond)
+          	}
+          	panic("state timeout")
+          }
+          func disabled(s *mgr.Service) {
+          	c, e := s.Config()
+          	must(e)
+          	check(c.StartType == mgr.StartDisabled, "SCM readback")
+          	k, e := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+s.Name, registry.QUERY_VALUE)
+          	must(e)
+          	defer k.Close()
+          	v, kind, e := k.GetIntegerValue("Start")
+          	must(e)
+          	check(kind == registry.DWORD && v == 4, "registry readback")
+          }
+          func cleanup(s *mgr.Service) {
+          	defer s.Close()
+          	defer func() { must(s.Delete()) }()
+          	must(s.ResetRecoveryActions())
+          	st, e := s.Query()
+          	must(e)
+          	if st.State != svc.Stopped {
+          		if st.State != svc.StopPending {
+          			_, e = s.Control(svc.Stop)
+          			must(e)
+          		}
+          		wait(s, svc.Stopped)
+          	}
+          }
+          func trial(m *mgr.Mgr, barrier bool) {
+          	var id [16]byte
+          	_, e := rand.Read(id[:])
+          	must(e)
+          	name := fmt.Sprintf("RecoveryLab%x", id)
+          	exe, e := os.Executable()
+          	must(e)
+          	s, e := m.CreateService(name, exe, mgr.Config{StartType: mgr.StartManual, ServiceStartName: `NT AUTHORITY\LocalService`}, name)
+          	must(e)
+          	defer func() {
+          		cleanup(s)
+          		for i := 0; i < 60; i++ {
+          			h, err := m.OpenService(name)
+          			if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+          				fmt.Println("DELETE verified")
+          				return
+          			}
+          			if err == nil {
+          				h.Close()
+          			} else if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+          				must(err)
+          			}
+          			time.Sleep(100 * time.Millisecond)
+          		}
+          		panic("delete pending")
+          	}()
+          	must(s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: delay}}, 86400))
+          	must(s.SetRecoveryActionsOnNonCrashFailures(true))
+          	must(s.Start())
+          	first := wait(s, svc.Running)
+          	check(first.ProcessId != 0, "initial pid")
+          	t := time.Now()
+          	_, e = s.Control(fail)
+          	must(e)
+          	stopped := wait(s, svc.Stopped)
+          	check(stopped.Win32ExitCode == 31, "failure not observed")
+          	if !barrier {
+          		next := wait(s, svc.Running)
+          		check(next.ProcessId != 0 && next.ProcessId != first.ProcessId && time.Since(t) >= delay-500*time.Millisecond, "unexpected restart")
+          		_, e = s.Control(verifyRestart)
+          		must(e)
+          		check(wait(s, svc.Stopped).Win32ExitCode == 0, "not a failure restart")
+          		fmt.Println("CONTROL restart reason confirmed")
+          		return
+          	}
+          	must(windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, windows.SERVICE_DISABLED, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil))
+          	disabled(s)
+          	check(time.Since(t) < delay/2, "barrier too late")
+          	check(errors.Is(s.Start(), windows.ERROR_SERVICE_DISABLED), "manual start not rejected")
+          	end := time.Now().Add(delay + 3*time.Second)
+          	for {
+          		st, e := s.Query()
+          		must(e)
+          		check(st.State == svc.Stopped && st.ProcessId == 0 && st.Win32ExitCode == 31, "state changed")
+          		if time.Now().After(end) {
+          			break
+          		}
+          		time.Sleep(50 * time.Millisecond)
+          	}
+          	disabled(s)
+          	fmt.Println("DISABLED remained stopped; queue state unknown")
+          }
+          func main() {
+          	service, e := svc.IsWindowsService()
+          	must(e)
+          	if service {
+          		check(len(os.Args) == 2, "service arguments")
+          		must(svc.Run(os.Args[1], inert{}))
+          		return
+          	}
+          	for k, v := range map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "LAB_ENV": "github-hosted", "RUNNER_OS": "Windows"} {
+          		check(os.Getenv(k) == v, "hosted manual Windows job only")
+          	}
+          	m, e := mgr.Connect()
+          	must(e)
+          	defer m.Disconnect()
+          	trial(m, false)
+          	trial(m, true)
+          	fmt.Println("PASS")
+          }
+          '@ | Set-Content -Encoding utf8NoBOM main.go
+            go build -mod=readonly -trimpath -o lab.exe .
+            if ($LASTEXITCODE) { throw 'Build failed' }
+            & .\lab.exe
+            if ($LASTEXITCODE) { throw 'SCM test failed' }
+          } finally {
+            Pop-Location
+            foreach ($name in 'lab.exe','main.go','go.mod','go.sum') {
+              $p = Join-Path $dir $name
+              if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -ErrorAction Stop }
+            }
+            [IO.Directory]::Delete($dir, $false)
+          }
